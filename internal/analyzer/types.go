@@ -61,6 +61,7 @@ type Summary struct {
 	NetworkRequests    int            `json:"network_requests"`
 	SensitiveParams    int            `json:"sensitive_params"`
 	InterestingComment int            `json:"interesting_comments"`
+	SourceMaps         int            `json:"source_maps"`
 	// Truncated counts findings dropped by per-category / total caps.
 	Truncated map[string]int `json:"truncated,omitempty"`
 	RiskScore int            `json:"risk_score"`
@@ -83,6 +84,10 @@ type Result struct {
 	Summary  Summary   `json:"summary"`
 	Findings []Finding `json:"findings"`
 	Error    string    `json:"error,omitempty"`
+
+	// lines is the scanned source split by line, kept unexported so findings
+	// can derive trimmed context windows from their line/column.
+	lines []string
 }
 
 func (s SourceKind) String() string {

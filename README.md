@@ -1,531 +1,180 @@
-# 🧅 Peelr
+# peelr
 
-[![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?style=flat&logo=go)](https://go.dev/)
-[![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen?style=flat)](#installation)
+[![Go](https://img.shields.io/badge/Go-1.21%2B-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen?style=flat)](go.mod)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat)](#installation)
+[![Release](https://img.shields.io/badge/release-v1.0.0-orange?style=flat)](https://github.com/ibfavas/peelr/releases)
 
-**Peelr is a JavaScript URL analysis and triage tool for security research.**
+Zero-dependency Go JavaScript security scanner with a CLI and an embedded local Web UI. Peelr fetches or reads JavaScript, reports exposed secrets, dangerous DOM sinks, endpoints, parameters, paths, and source maps, and tracks findings across scans with history and diffs.
 
-You give Peelr direct JavaScript URLs or local JavaScript files. It fetches or reads the source, analyzes the code, and highlights the findings worth reviewing first.
+![peelr terminal scan output](assets/peelr-cli.png)
 
-Current release: `3.0.1`
+## Web UI
 
-## ⚡ Quickstart
+The local Web UI is embedded in the binary and works offline with no CDN or external assets. Paste URLs, upload a URL list, or analyze local `.js` files; filter by category, source, severity, diff state, or search text; inspect trimmed match context; copy values; dismiss noise; export JSON or CSV; and review history snapshots.
+
+![peelr Web UI scan launcher](assets/peelr-web-input.png)
+
+![peelr Web UI showing scan results and filters](assets/peelr-web-console.png)
+
+![peelr Web UI filtered to source map findings](assets/peelr-web-filtered.png)
+
+## Install
+
+### Go install
+
+```bash
+go install github.com/ibfavas/peelr/cmd/peelr@latest
+```
+
+Installs `peelr` into `$GOPATH/bin` (or `$GOBIN` when set).
+
+### Install script (Linux/macOS, no sudo)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ibfavas/peelr/main/install.sh | sh
+```
+
+The script detects `linux/amd64`, `linux/arm64`, `darwin/amd64`, or `darwin/arm64`, downloads the matching release archive, verifies its SHA-256 against the release `sha256sums.txt`, and installs the binary to `~/.local/bin/peelr`. If `~/.local/bin` is not on your `PATH`, it prints:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+It also works from a checkout (`./install.sh`) and accepts `VERSION=1.0.0` to pin a release or `INSTALL_DIR` to choose another destination. Release archives are static (`CGO_ENABLED=0`) builds published by the `v*` tag workflow.
+
+### Build from source
 
 ```bash
 git clone https://github.com/ibfavas/peelr.git
 cd peelr
 go build -o peelr ./cmd/peelr
-
-# Web UI → http://127.0.0.1:8080
-./peelr
-
-# CLI: scan a URL, a list of URLs, or local files
-./peelr --url https://target.com/app.js
-./peelr --file js_urls.txt
-./peelr --js-file ./dist
-cat js_urls.txt | ./peelr
+mkdir -p ~/.local/bin
+install -m 0755 peelr ~/.local/bin/peelr
+export PATH="$HOME/.local/bin:$PATH"
+peelr --version
 ```
 
-## 🆕 What's New in 3.0
+Peelr uses only the Go standard library (`go 1.21+`).
 
-- **Rebuilt detection engine** — detectors now run against real string literals instead of raw regex lines, which kills the biggest false-positive classes (DOM sinks inside strings, `keyboard` matching `key`, division operators read as paths).
-- **Confidence you can act on** — placeholder values (`AKIAIOSFODNN7EXAMPLE`), dummy passwords, template-interpolated values, and example domains are downgraded or dropped instead of reported as secrets.
-- **Only sensitive function parameters** — `function login(user, token)` no longer reports every parameter; only sensitive-named ones.
-- **Redesigned web UI** — a scan → prioritize → inspect → export workflow with a stats dashboard, category tabs with counts, severity filter, search, finding dismissal, pagination, and JSON/CSV export.
-- **Performance** — minified bundles are scanned in chunks with quote-parity-safe literal extraction (a 3.3 MB single-line bundle analyzes in ~2.3 s), findings are capped per category (400) and overall (3000), and the UI paginates and virtualizes large result sets.
-- **CLI** — new `-min-severity` filter; severity-sorted table/plain output.
-- **Server** — `GET /api/jobs/{id}/export?format=csv|json`, accepts any `http(s)` URL (no more silent drops of URLs without `.js`), browser-like User-Agent on fetch, in-memory job store is bounded.
+## Usage
 
-## Why Peelr
-
-When you already have JavaScript URLs, the hard part is usually not collection. The hard part is triage.
-
-Large frontend bundles often contain:
-
-- exposed secrets and tokens
-- dangerous DOM sinks
-- internal API routes
-- sensitive parameters
-- filesystem paths
-- comments that reveal implementation details
-
-Peelr is built for that workflow. It is intentionally focused:
-
-- no domain discovery
-- no crawler logic
-- no archive expansion
-- no browser automation
-
-It is meant for the moment where you already have `.js` URLs and want fast answers about what deserves attention first.
-
-## 🔍 Security Detection
-
-### 🔑 API Keys
-
-Peelr detects:
-
-- AWS access key patterns
-- Google API keys
-- GitHub tokens
-- Stripe keys
-- PayPal tokens
-- Slack tokens and webhook-like strings
-- Firebase references and client-side keys
-- JWT tokens
-- SendGrid keys
-- generic API key and access token patterns
-
-### 🔐 Credentials
-
-Peelr looks for:
-
-- hardcoded passwords
-- hardcoded usernames
-- bearer tokens
-- basic auth headers
-- database connection strings
-- private key blocks
-
-### 📧 Email Addresses
-
-Peelr extracts email addresses found in JavaScript code and applies stricter validation so strings that are really URL fragments with `@` do not get treated as normal email findings.
-
-### ⚠️ XSS Vulnerabilities
-
-Peelr identifies client-side patterns that commonly lead to Cross-Site Scripting issues, including:
-
-- `innerHTML` assignments
-- `outerHTML` assignments
-- `document.write()` usage
-- `eval()` usage
-- `new Function()`
-- `insertAdjacentHTML`
-- `srcdoc`
-- React `dangerouslySetInnerHTML`
-- jQuery HTML injection points
-
-### 🧪 XSS Functions
-
-Peelr also flags function patterns and DOM usage that may become XSS sinks depending on how data reaches them. The output is meant to help you prioritize manual review, not claim exploitability automatically.
-
-## 🌐 API & Endpoint Discovery
-
-Peelr extracts:
-
-- API endpoints referenced in `fetch()`
-- `axios` request paths
-- `XMLHttpRequest` `.open()` targets
-- jQuery AJAX URLs
-- endpoint literals
-- base paths and versioned routes
-- network request hints across the file
-
-## 📋 Parameter Analysis
-
-Peelr finds:
-
-- URL query parameters such as `?key=` and `&email=`
-- function parameters
-- sensitive parameters such as `token`, `key`, `secret`, `password`, and related names
-
-## 📁 Path & Directory Discovery
-
-Peelr extracts:
-
-- relative paths
-- absolute paths
-- filesystem-like references
-- embedded file and route references
-
-## 💬 Code Analysis
-
-Peelr highlights:
-
-- interesting comments like `TODO`, `FIXME`, `SECURITY`, `HACK`, `BUG`, and `WARNING`
-- suspicious comments containing sensitive or security-relevant language
-
-## 🚀 Advanced Features
-
-- Multiple File Analysis: analyze one or many JavaScript URLs in a single run
-- Local JavaScript Analysis: analyze `.js` files directly without fetching them from the network
-- File Upload: upload a text file with multiple JavaScript URLs in the web UI
-- Live Results: view results as they are processed
-- Triage Dashboard: stats strip, category tabs with counts, severity filter, and search
-- Dismiss & Export: dismiss false positives, restore them later, export JSON/CSV
-- Scan History: revisit previous CLI and web scans from the UI
-- Reduced False Positives: literal-scoped detection, whole-token sensitive-name matching, and placeholder/dummy-value filtering
-
-## 🖼️ Screenshots
-
-![Peelr input view](assets/peelr-web-input.png)
-
-![Peelr results view](assets/peelr-web-console.png)
-
-## 🛠️ Installation
-
-Requirement: `Go 1.21+`
-
-### Linux
-
-Ubuntu or Debian:
+### Scan JavaScript
 
 ```bash
-sudo apt install golang-go
+peelr --url https://target.com/static/app.js
+peelr --file js_urls.txt
+peelr --js-file ./bundle.js
+peelr --js-file ./dist
+peelr --js-file ./a.js,./b.js
 ```
 
-Arch Linux:
+`--file` expects one JavaScript URL per line. `--js-file` accepts a JavaScript file, a directory of `.js` files, or comma-separated paths. Any `http(s)` URL can be scanned, even if it does not end in `.js`.
+
+### Pipelines and stdin
 
 ```bash
-sudo pacman -S go
+cat js_urls.txt | peelr
+katana | grep '\.js$' | peelr
+katana -u https://target.com | grep '\.js$' | peelr
 ```
 
-### macOS
+Piped input is consumed to EOF, non-`http(s)` lines are ignored, and duplicates are removed. `--url`, `--file`, positional URL arguments, and stdin can be combined.
+
+### Output formats and filters
 
 ```bash
-brew install go
+peelr --url https://target.com/app.js --format table
+peelr --url https://target.com/app.js --format json
+peelr --url https://target.com/app.js --format plain
+peelr --url https://target.com/app.js --min-severity high
+peelr --url https://target.com/app.js --diff
 ```
 
-### Build
+The table format groups findings by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`) with per-file severity counts and aligned columns. `json` includes the API contract used by the Web UI and history store, including trimmed `snippet` and `context` windows for minified single-line matches. `plain` is tab-separated for scripting. `--no-color` is accepted for pipelines; Peelr emits plain text without ANSI escapes.
+
+### Web UI
 
 ```bash
-git clone https://github.com/ibfavas/peelr.git
-cd peelr
-go build -o peelr ./cmd/peelr
+peelr
+# http://127.0.0.1:8080
 ```
-
-Peelr uses the Go standard library only.
-
-## 📖 Usage
-
-### Run the Web UI
 
 ```bash
-./peelr
+peelr --listen 0.0.0.0 --port 9000
 ```
 
-Default address:
+The Web UI supports pasted URLs, URL list uploads, local `.js` uploads, async job progress, source/category/severity/diff/search filters, one-click value copy, JSON/CSV export, and `~/.peelr/history` snapshots. When a saved snapshot matches the loaded live scan, the UI compares them and marks new and resolved findings.
 
-```text
-http://127.0.0.1:8080
-```
+### History and diffs
 
-Custom bind address and port:
+Scan history is stored in `~/.peelr/history/`.
 
 ```bash
-./peelr --listen 0.0.0.0 --port 9000
+peelr --history
+peelr --url https://target.com/app.js --diff
+peelr --clear-history
 ```
 
-### Analyze a Single JavaScript URL
+`--diff` compares the current scan against the previous snapshot for the same source and reports new, gone, and unchanged findings.
 
-```bash
-./peelr --url https://target.com/app.js
-```
+## Flags
 
-### Analyze a File Containing JavaScript URLs
-
-```bash
-./peelr --file js_urls.txt
-```
-
-Expected format:
-
-```text
-https://example.com/app.js
-https://cdn.example.com/vendor.js
-https://static.example.com/runtime.js
-```
-
-### Analyze Local JavaScript Files Directly
-
-```bash
-./peelr --js-file ./sample-test.js
-./peelr --js-file ./dist
-./peelr --js-file ./a.js,./b.js
-```
-
-### Pipe JavaScript URLs In
-
-```bash
-cat js_urls.txt | ./peelr
-```
-
-## 🖥️ Web UI Guide
-
-The web UI is focused on direct JavaScript URL analysis.
-
-You can:
-
-- paste one or more JavaScript URLs (any `http(s)` URL — they don't need to end in `.js`)
-- upload a text file containing JavaScript URLs
-- run an analysis job and monitor progress live while files are processed
-- review the stats dashboard: files, findings, secrets, critical/high counts, top risk
-- switch category tabs (All, Secrets, XSS & sinks, Endpoints, Parameters, Paths, Emails, Comments) with live counts
-- filter by severity (all severities shown by default)
-- search across titles, values, and notes
-- expand a finding for its context line, code snippet, and analyst note
-- dismiss false positives (and restore them later)
-- export the job as JSON or CSV
-- open scan history to inspect previous CLI and web scans
-
-### Web UI Workflow
-
-1. Start Peelr with `./peelr`.
-2. Open `http://127.0.0.1:8080`.
-3. Paste JavaScript URLs or upload a list file.
-4. Click `Scan` and watch the progress bar and per-file status.
-5. Triage from the dashboard: start with the Secrets tab and Critical/High severities.
-6. Expand findings for context, dismiss noise, export what matters.
-
-## 📤 CLI Output Formats
-
-### Table
-
-```bash
-./peelr --url https://target.com/app.js --format table
-```
-
-### JSON
-
-```bash
-./peelr --url https://target.com/app.js --format json
-```
-
-### Plain
-
-```bash
-./peelr --url https://target.com/app.js --format plain
-```
-
-### Filter by minimum severity (table/plain)
-
-```bash
-./peelr --url https://target.com/app.js --min-severity high
-```
-
-Accepted values: `critical`, `high`, `medium`, `low`, `info`.
-
-## 🧪 Example CLI Output
-
-The repository includes a local sample file at [sample-test.js](sample-test.js).
-
-Run it with:
-
-```bash
-./peelr --js-file ./sample-test.js
-```
-
-Example output (Peelr 3.0.1):
-
-```text
-sample-test.js
-23 lines  11 findings  risk MEDIUM [41/100]
-SEVERITY  CONFIDENCE  CATEGORY     TYPE                       LINE  VALUE
-high      high        api_keys     JWT Token                  6     eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoidGVzdCJ9.signature
-high      medium      credentials  Hardcoded Password         7     super-secret-password
-high      medium      xss          innerHTML Assignment       18    .innerHTML =
-high      medium      xss          document.write Usage       19    document.write(
-medium    high        parameters   Sensitive Query Parameter  10    email
-medium    high        parameters   Sensitive Query Parameter  10    token
-medium    medium      credentials  Hardcoded Secret           6     eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoidGVzdCJ9.signature
-medium    low         comments     Security Comment           2     // SECURITY: test fixture for Peelr CLI validation
-medium    low         credentials  Hardcoded Secret           5     <redacted>
-info      medium      endpoints    Endpoint Literal           10    /api/v1/profile?email=security@example.com&token=demo-token
-info      low         comments     TODO Comment               1     // TODO: remove before production
-```
-
-This sample demonstrates that Peelr can surface multiple categories in one pass:
-
-- API keys and JWTs
-- credentials
-- XSS sinks
-- sensitive query parameters (only sensitive names — not every parameter)
-- endpoints
-- security-relevant comments
-
-Note the noise control in that output: the placeholder AWS key is downgraded to medium/low with its value redacted, the example-domain email is skipped, and non-sensitive function parameters are ignored.
-
-## 🕘 History and Diffing
-
-Peelr stores scan history in:
-
-```text
-~/.peelr/history/
-```
-
-### Show history
-
-```bash
-./peelr --history
-```
-
-### Diff against the previous scan
-
-```bash
-./peelr --url https://target.com/app.js --diff
-```
-
-### Clear stored history
-
-```bash
-./peelr --clear-history
-```
-
-## 🔌 HTTP API
-
-Peelr uses a job-based API for the web UI.
-
-### Create a job
-
-Send JavaScript URLs in the `urls` form field, or upload a text file with one JavaScript URL per line.
-
-Example:
-
-```bash
-curl -X POST http://127.0.0.1:8080/api/jobs \
-  -F 'urls=https://target.com/app.js
-https://target.com/vendor.js'
-```
-
-Response:
-
-```json
-{"job_id":"..."}
-```
-
-### Poll a job
-
-```bash
-curl http://127.0.0.1:8080/api/jobs/JOB_ID
-```
-
-### Read history
-
-```bash
-curl http://127.0.0.1:8080/api/history
-```
-
-### Export a job's findings
-
-```bash
-curl "http://127.0.0.1:8080/api/jobs/JOB_ID/export?format=csv" -o findings.csv
-curl "http://127.0.0.1:8080/api/jobs/JOB_ID/export?format=json" -o findings.json
-```
-
-The export is a flat list of findings with `file` and `origin` columns attached.
-
-## 🔧 Technical Details
-
-### 🏗️ Architecture
-
-- Backend: Go with the standard library
-- Frontend: vanilla JavaScript, HTML, and CSS
-- Analysis engine: literal-scoped JavaScript inspection — detectors run against
-  extracted string literals (for secrets, endpoints, emails, paths) or against
-  code with literals blanked (for DOM sinks and function parameters), with
-  whole-token sensitive-name matching and placeholder/dummy-value filtering
-
-### 🖥️ Server-Side Processing
-
-All analysis is performed server-side for:
-
-- consistency across browsers
-- lower client-side overhead
-- safer handling of large JavaScript files
-- easier history and diff support
-
-### 📏 Current Limits
-
-| Limit | Value |
+| Flag | Description |
 |---|---|
-| Maximum fetched source size | `20 MB` |
-| Maximum JavaScript URLs per web job | `250` |
-| URL fetch timeout | `20s` |
-| Findings kept per category | `400` (rest counted in `summary.truncated`) |
-| Findings kept per file | `3000` |
+| `--url <url>` | Scan a single JavaScript URL |
+| `--file <path>` | Read JavaScript URLs from a file, one per line |
+| `--js-file <path>` | Scan a local `.js` file, directory, or comma-separated paths |
+| `--format <format>` | Output format: `table` (default), `json`, or `plain` |
+| `--min-severity <level>` | Show findings at or above `critical`, `high`, `medium`, `low`, or `info` |
+| `--diff` | Compare results with the previous scan |
+| `--history` | List saved scans |
+| `--clear-history` | Delete saved history |
+| `--workers <n>` | Concurrent fetch workers for URL mode (default `4`) |
+| `--silent` | Suppress the banner and progress output |
+| `--no-color` | Disable color output (output is already plain; accepted for scripts) |
+| `--listen <addr>` | Web UI listen address (default `127.0.0.1`) |
+| `--port <n>` | Web UI port (default `8080`) |
+| `--version` | Print version and exit |
 
-## 📊 Risk Scoring
+## Detections
 
-Each analyzed JavaScript file gets a `0-100` risk score and a label.
-
-| Score | Label |
+| Category | What Peelr reports |
 |---|---|
-| `80-100` | `critical` |
-| `55-79` | `high` |
-| `28-54` | `medium` |
-| `10-27` | `low` |
-| `0-9` | `minimal` |
+| `api_keys` | AWS keys, Google API keys, GitHub/GitLab tokens, OpenAI and Stripe keys, Slack tokens/webhooks, Firebase refs, JWTs, SendGrid keys, generic API keys/access tokens |
+| `credentials` | Hardcoded passwords/usernames/secrets, bearer and basic auth headers, database connection strings, private key blocks |
+| `xss` | `innerHTML`/`outerHTML`, `document.write`, `eval`, `new Function`, `dangerouslySetInnerHTML`, jQuery HTML sinks, `insertAdjacentHTML`, `srcdoc`, `postMessage` handlers, `document.domain`, location redirect sinks |
+| `endpoints` | `fetch`, `axios`, XHR `open()`, jQuery AJAX calls, endpoint literals, WebSocket endpoints |
+| `source_maps` | `sourceMappingURL=` comments and `.js.map` paths |
+| `parameters` | URL query parameters and sensitive-named function parameters |
+| `paths` | Unix and Windows paths, S3 references, sensitive filenames |
+| `emails` | Email addresses, excluding example/test domains |
+| `comments` | `TODO`, `FIXME`, `HACK`, and security-related comments |
 
-Risk is based on:
+Findings carry severity and confidence. Placeholder and sample values, low-entropy filler, oversized base64 blobs, code fragments, vendor namespace URLs, MIME types, and unrelated query-like strings are filtered or downgraded to cut noise in minified bundles.
 
-- finding severity
-- finding confidence
-- finding volume
+## Exit codes
 
-## 🎯 Confidence Levels
-
-| Confidence | Meaning |
+| Code | Meaning |
 |---|---|
-| `high` | strong pattern with relatively low false positive rate |
-| `medium` | useful signal that still needs manual validation |
-| `low` | broad heuristic or context with higher noise potential |
+| `0` | Scan completed with no high or critical findings |
+| `1` | At least one high or critical finding was reported |
+| `2` | Bad flags, invalid format/min-severity, or unreadable input file/missing `--js-file` path |
+| `3` | A source could not be fetched or read, or the Web UI server failed to start |
 
-## ⚡ Performance Notes
+## Limits and tradeoffs
 
-Peelr 3.0 is built to stay fast on minified bundles and noisy scans:
+Peelr is intentionally a fast, zero-dependency triage tool, not a full JavaScript security engine.
 
-- long lines are scanned in overlapping chunks, but string literals are extracted once per line so chunk boundaries can't corrupt quote state
-- findings are capped at 400 per category and 3000 per file; the dropped counts are reported in `summary.truncated`
-- findings are sorted severity/confidence-first so the important ones surface immediately
-- the web UI paginates findings (60 per file), collapses file groups, expands findings in place without re-rendering, and debounces search
-- the CLI skips blocking on stdin when nothing is piped in
+- Detection is regex and literal-scoped heuristics, not an AST parser or data-flow analysis. Peelr does not execute JavaScript, so findings are leads to verify manually.
+- Generic patterns can still produce false positives; entropy checks, placeholder filtering, and whole-token identifier matching reduce noise but do not eliminate it.
+- Minified single-line bundles are scanned in overlapping chunks with quote-safe literal extraction. Match snippets and context are trimmed to roughly 110-character windows around the match; line numbers point to the bundle line, not original source.
+- Findings are capped at 400 per category and 3,000 per source; dropped counts are reported in `summary.truncated`.
+- Source map findings only report references (`sourceMappingURL=` and `.js.map` paths); Peelr does not fetch or parse source maps.
+- There is no crawler, domain discovery, archive expansion, or browser automation. You supply JavaScript URLs, URL lists, or local files.
+- The Web UI binds to `127.0.0.1` by default and has no authentication. Do not expose it to untrusted networks.
+- Prebuilt release targets are `linux/amd64`, `linux/arm64`, `darwin/amd64`, and `darwin/arm64`.
 
-Measured on a 3.3 MB single-line minified bundle (60,000 string literals): ~2.3 s end to end, with exact kept/truncated accounting.
+## License
 
-## 🎯 Use Cases
-
-- Bug Bounty Hunting: find exposed API keys, credentials, and risky sinks quickly
-- Security Audits: identify vulnerable client-side patterns in JavaScript-heavy applications
-- Code Review: automate repetitive reconnaissance and triage
-- Asset Discovery: map API endpoints, routes, and path references
-- Penetration Testing: surface likely attack vectors for manual validation
-
-## ⚖️ What Peelr Is and Isn't
-
-| Peelr does | Peelr does not |
-|---|---|
-| Analyze direct JavaScript URLs | Discover JavaScript from domains |
-| Analyze local JavaScript files | Crawl websites like a browser |
-| Highlight secrets and dangerous client-side patterns | Prove exploitability |
-| Preserve code context for fast review | Replace manual validation |
-| Prioritize high-signal findings | Eliminate all false positives |
-
-## 🤝 Contributing
-
-Contributions are welcome.
-
-Typical workflow:
-
-1. Fork the repository.
-2. Create a feature branch.
-3. Make the change.
-4. Run `go build ./...`.
-5. Open a pull request.
-
-## 🛡️ Safety and Ethics
-
-Use Peelr only on systems you own or have explicit written permission to test.
-
-This tool is intended for:
-
-- authorized security reviews
-- internal application testing
-- bug bounty recon where program rules allow it
-- education in secure code review and reconnaissance
-
-Unauthorized access to computer systems is illegal.
-
-## 📝 License
-
-See [MIT LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Peelr: local JavaScript recon and triage for secrets, DOM sinks, endpoints, parameters and source maps.">
+<title>peelr: JavaScript recon and triage</title>
+<link rel="stylesheet" href="/static/app.css?v=1.0.0">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">//</span>
+      <span class="brand-name">peelr</span>
+      <span class="brand-version">1.0.0</span>
+      <span class="brand-sub">JavaScript recon and triage</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="history-btn" class="btn ghost" type="button">History</button>
+    </div>
+  </div>
+</header>
+
+<main class="workspace">
+  <aside class="launcher" aria-labelledby="launcher-title">
+    <div class="launcher-head">
+      <h1 id="launcher-title">New scan</h1>
+      <p class="launcher-note">Paste JavaScript URLs, upload a URL list, or analyze local JS files. Findings are triage leads, verify before reporting.</p>
+    </div>
+    <form id="scan-form" novalidate>
+      <div class="field">
+        <label for="urls">JavaScript URLs</label>
+        <textarea id="urls" rows="7" spellcheck="false" placeholder="https://target.test/static/app.js&#10;https://target.test/assets/main.js"></textarea>
+      </div>
+      <div class="field">
+        <span class="field-label" id="upload-label">Input files</span>
+        <div class="upload-row" role="group" aria-labelledby="upload-label">
+          <label class="btn ghost file-label" for="file">Upload URL list</label>
+          <input type="file" id="file" accept=".txt,.csv,.list" multiple hidden>
+          <label class="btn ghost file-label" for="jsfiles">Upload JS files</label>
+          <input type="file" id="jsfiles" accept=".js,text/javascript,application/javascript" multiple hidden>
+        </div>
+        <div id="picked-files" class="picked-files" aria-live="polite"></div>
+      </div>
+      <div id="scan-error" class="error" role="alert" hidden></div>
+      <div class="launcher-actions">
+        <button id="scan" class="btn primary" type="submit">Scan</button>
+        <button id="clear" class="btn ghost" type="button">Clear</button>
+      </div>
+    </form>
+    <p class="launcher-limits">Up to 250 sources per scan. 20 second fetch timeout, 20 MB source cap, 4 concurrent workers.</p>
+  </aside>
+
+  <section class="work" aria-labelledby="work-title">
+    <div id="empty-state" class="empty-state">
+      <h2 id="work-title">No scan loaded</h2>
+      <p>Start a scan on the left, or open <button id="empty-history" class="link-btn" type="button">history</button> to inspect saved snapshots.</p>
+    </div>
+
+    <section id="results-section" hidden aria-labelledby="result-title">
+      <div id="snapshot-banner" class="notice" hidden>
+        <span id="snapshot-text"></span>
+        <button id="back-to-scan" class="btn ghost small" type="button">Back to live scan</button>
+      </div>
+
+      <header class="summary">
+        <div class="summary-head">
+          <h2 id="result-title">Scan results</h2>
+          <span id="job-status" class="state">queued</span>
+        </div>
+        <div id="progress-wrap" class="progress-wrap" aria-live="polite">
+          <div class="progress-track"><div id="bar" class="progress-bar"></div></div>
+          <span id="progress-text" class="progress-text"></span>
+        </div>
+        <div id="stats" class="stats"></div>
+      </header>
+
+      <div id="file-status" class="file-status" aria-live="polite"></div>
+
+      <div class="toolbar">
+        <div class="tabs" id="cat-tabs" role="tablist" aria-label="Category"></div>
+        <div class="filters">
+          <div class="filter-field search-field">
+            <label for="search">Search</label>
+            <input id="search" type="search" placeholder="title, value, note, URL" autocomplete="off">
+          </div>
+          <div class="filter-field">
+            <label for="file-filter">Source</label>
+            <select id="file-filter"><option value="all">All sources</option></select>
+          </div>
+          <div class="filter-field">
+            <label for="sev-filter">Severity</label>
+            <select id="sev-filter">
+              <option value="all">All</option>
+              <option value="critical">Critical and up</option>
+              <option value="high">High and up</option>
+              <option value="medium">Medium and up</option>
+              <option value="low">Low and up</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="diff-filter">Diff</label>
+            <select id="diff-filter">
+              <option value="all">All findings</option>
+              <option value="new">New</option>
+              <option value="resolved">Resolved</option>
+              <option value="unchanged">Unchanged</option>
+            </select>
+          </div>
+        </div>
+        <div class="toolbar-actions">
+          <button id="copy-values" class="btn ghost small" type="button">Copy values</button>
+          <button id="export-json" class="btn ghost small" type="button">Export JSON</button>
+          <button id="export-csv" class="btn ghost small" type="button">Export CSV</button>
+        </div>
+      </div>
+
+      <div id="dismiss-bar" class="dismiss-bar" hidden>
+        <span id="dismiss-count" class="muted"></span>
+        <button id="toggle-dismissed" class="btn ghost small" type="button">Show dismissed</button>
+        <button id="restore-dismissed" class="btn ghost small" type="button">Restore all</button>
+      </div>
+
+      <div id="files" class="files"></div>
+      <div id="no-match" class="empty-inline" hidden>No findings match the current filters.</div>
+    </section>
+  </section>
+</main>
+
+<div id="history-overlay" class="overlay" hidden>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="history-title">
+    <div class="drawer-head">
+      <h2 id="history-title">Scan history</h2>
+      <button id="history-close" class="btn ghost small" type="button">Close</button>
+    </div>
+    <p class="drawer-note">Snapshots stored in ~/.peelr/history on this machine. Select one to inspect its findings.</p>
+    <div id="history-list" class="history-list"></div>
+  </aside>
+</div>
+
+<footer class="footer">
+  <span class="muted">peelr 1.0.0. Local only. Findings are triage leads, verify before reporting.</span>
+</footer>
+
+<script src="/static/app.js?v=1.0.0"></script>
+</body>
+</html>

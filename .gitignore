@@ -5,6 +5,12 @@
 # scan history (personal data)
 .peelr/
 
+# local planning notes
+IDEA.md
+
+# local Hallmark sweep artifacts
+.hallmark/
+
 # OS noise
 .DS_Store
 Thumbs.db

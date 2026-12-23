@@ -3,6 +3,8 @@ package analyzer
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -160,6 +162,21 @@ func isPathChar(c rune) bool {
 		strings.ContainsRune("._-~/:?&=#%@+", c)
 }
 
+// isURLishLiteral keeps query-parameter scanning to values that look like a
+// URL or route instead of arbitrary minified strings containing '?'.
+func isURLishLiteral(v string) bool {
+	if len(v) > 2048 || strings.ContainsAny(v, " 	\n\r") {
+		return false // minified prose/code, not a URL literal
+	}
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "ws://") || strings.HasPrefix(lower, "wss://") ||
+		strings.HasPrefix(v, "/") {
+		return true
+	}
+	return strings.Contains(v, "/") && strings.Contains(v, "=")
+}
+
 // looksLikeEndpoint decides whether a string-literal value is plausibly a
 // URL or route. It must not contain whitespace or quote characters, which
 // rules out prose, sentences, and most minified-code accidents.
@@ -171,6 +188,9 @@ func looksLikeEndpoint(v string) bool {
 		return false
 	}
 	if strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "http://") {
+		if isNamespaceURL(v) {
+			return false
+		}
 		return len(v) >= 12
 	}
 	if strings.HasPrefix(v, "wss://") || strings.HasPrefix(v, "ws://") {
@@ -200,14 +220,36 @@ func looksLikeEndpoint(v string) bool {
 		}
 		return true
 	}
-	// Bare relative route such as "api/v1/users".
+	// Bare relative route such as "api/v1/users", but not MIME types
+	// ("image/png") or library constants that share the slash shape.
 	if len(v) >= 4 && strings.Contains(v, "/") {
+		if mimeTypeRe.MatchString(v) {
+			return false
+		}
 		for _, c := range v {
 			if !isPathChar(c) {
 				return false
 			}
 		}
 		return true
+	}
+	return false
+}
+
+var mimeTypeRe = regexp.MustCompile(`^(?:application|text|image|audio|video|font|multipart|model|message)/[a-z0-9.+-]+$`)
+
+// isNamespaceURL drops XML schema/namespace identifiers emitted by vendor
+// libraries (w3.org etc.); they are constants, not reachable endpoints.
+func isNamespaceURL(v string) bool {
+	lower := strings.ToLower(v)
+	for _, prefix := range []string{
+		"http://www.w3.org/", "https://www.w3.org/",
+		"http://schemas.xmlsoap.org/", "http://json-schema.org/", "https://json-schema.org/",
+		"http://ns.adobe.com/", "http://purl.org/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
 	}
 	return false
 }
@@ -282,14 +324,69 @@ func validateOpenAIKey(value string) (bool, Confidence, string) {
 	return true, ConfHigh, ""
 }
 
-// validateSecretValue drops placeholders and dummy values for generic
-// credential patterns.
-func validateSecretValue(value string) (bool, Confidence, string) {
-	if isDummyValue(value) {
-		return false, "", ""
+// shannonEntropy measures bits per character. Real keys are mixed; repeated
+// filler (xxxxxxxx, 000000) and short human placeholders are not.
+func shannonEntropy(value string) float64 {
+	if value == "" {
+		return 0
 	}
-	if isPlaceholder(value) {
-		return true, ConfLow, "Value looks like a placeholder or example."
+	counts := map[rune]int{}
+	total := 0
+	for _, r := range value {
+		counts[r]++
+		total++
+	}
+	entropy := 0.0
+	for _, n := range counts {
+		p := float64(n) / float64(total)
+		entropy -= p * math.Log2(p)
+	}
+	return entropy
+}
+
+// looksLikeSecretValue rejects the value-level noise that generic key/content
+// patterns pick up inside minified bundles: placeholders, repeated filler,
+// template interpolation, sequential runs and oversized base64 blobs.
+func looksLikeSecretValue(value string) bool {
+	value = strings.TrimSpace(value)
+	if len(value) < 8 || len(value) > 120 {
+		return false
+	}
+	if strings.Contains(value, "${") || strings.ContainsAny(value, " 	\n") {
+		return false
+	}
+	if strings.ContainsAny(value, "(){}[]<>\\\"`") {
+		return false // code fragments, not credential values
+	}
+	if shannonEntropy(value) < 2.0 {
+		return false
+	}
+	lower := strings.ToLower(value)
+	for _, seq := range []string{"abcdefghijklmnopqrstuvwxyz", "0123456789", "qwertyuiop"} {
+		if strings.Contains(lower, seq) {
+			return false
+		}
+	}
+	// Sequential alphabet/digit runs such as "abcdefghijklmnop" or "123456789".
+	run := 1
+	for i := 1; i < len(lower); i++ {
+		if lower[i] == lower[i-1]+1 {
+			run++
+			if run >= 6 {
+				return false
+			}
+		} else {
+			run = 1
+		}
+	}
+	return true
+}
+
+// validateSecretValue drops placeholders, dummy values and low-entropy filler
+// for generic credential patterns.
+func validateSecretValue(value string) (bool, Confidence, string) {
+	if isDummyValue(value) || isPlaceholder(value) || !looksLikeSecretValue(value) {
+		return false, "", ""
 	}
 	return true, "", ""
 }

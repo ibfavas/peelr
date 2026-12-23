@@ -1,13 +1,16 @@
 package server
 
 import (
+	"embed"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"mime/multipart"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -17,18 +20,25 @@ import (
 	"github.com/ibfavas/peelr/internal/history"
 )
 
+// The UI is embedded so a single binary serves the app with zero filesystem
+// or network dependencies (no CDN fonts, no external assets).
+//
+//go:embed web
+var webFS embed.FS
+
 const maxSourcesPerJob = 250
 
 type Job struct {
-	ID        string            `json:"id"`
-	Mode      string            `json:"mode"`
-	Status    string            `json:"status"`
-	CreatedAt string            `json:"created_at"`
-	UpdatedAt string            `json:"updated_at"`
-	Total     int               `json:"total"`
-	Completed int               `json:"completed"`
-	Results   []analyzer.Result `json:"results"`
-	Error     string            `json:"error,omitempty"`
+	ID        string                        `json:"id"`
+	Mode      string                        `json:"mode"`
+	Status    string                        `json:"status"`
+	CreatedAt string                        `json:"created_at"`
+	UpdatedAt string                        `json:"updated_at"`
+	Total     int                           `json:"total"`
+	Completed int                           `json:"completed"`
+	Results   []analyzer.Result             `json:"results"`
+	Diffs     map[string]history.DiffResult `json:"diffs,omitempty"`
+	Error     string                        `json:"error,omitempty"`
 }
 
 type jobStore struct {
@@ -38,20 +48,44 @@ type jobStore struct {
 
 var store = &jobStore{jobs: map[string]*Job{}}
 
+// Start serves the local Web UI and API on addr.
 func Start(addr string) error {
+	log.Printf("Peelr listening on %s", addr)
+	return http.ListenAndServe(addr, newMux())
+}
+
+// newMux wires every route. Tests exercise it directly via httptest.
+func newMux() http.Handler {
 	mux := http.NewServeMux()
-	fs := http.FileServer(http.Dir("web/static"))
-	mux.Handle("/static/", http.StripPrefix("/static/", fs))
+	staticFS, err := fs.Sub(webFS, "web/static")
+	if err != nil {
+		panic(err)
+	}
+	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(staticFS)))
+	mux.Handle("/static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		staticHandler.ServeHTTP(w, r)
+	}))
 	mux.HandleFunc("/", indexHandler)
 	mux.HandleFunc("/api/jobs", createJobHandler)
 	mux.HandleFunc("/api/jobs/", jobHandler)
 	mux.HandleFunc("/api/history", historyHandler)
-	log.Printf("Peelr listening on %s", addr)
-	return http.ListenAndServe(addr, mux)
+	return mux
 }
 
 func indexHandler(w http.ResponseWriter, r *http.Request) {
-	http.ServeFile(w, r, "web/templates/index.html")
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	page, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		http.Error(w, "ui not available", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(page)
 }
 
 func createJobHandler(w http.ResponseWriter, r *http.Request) {
@@ -64,28 +98,30 @@ func createJobHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sources, err := collectJSSources(r.MultipartForm)
+	sources, err := collectSources(r.MultipartForm)
 	if err != nil {
 		jsonError(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if len(sources) == 0 {
-		jsonError(w, "no javascript urls provided", http.StatusBadRequest)
+		jsonError(w, "no javascript urls or files provided", http.StatusBadRequest)
 		return
 	}
 	if len(sources) > maxSourcesPerJob {
-		jsonError(w, fmt.Sprintf("too many javascript urls: max %d", maxSourcesPerJob), http.StatusBadRequest)
+		jsonError(w, fmt.Sprintf("too many sources: max %d", maxSourcesPerJob), http.StatusBadRequest)
 		return
 	}
 
+	now := time.Now().UTC().Format(time.RFC3339)
 	job := &Job{
 		ID:        fmt.Sprintf("%d", time.Now().UnixNano()),
 		Mode:      "js",
 		Status:    "queued",
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		CreatedAt: now,
+		UpdatedAt: now,
 		Total:     len(sources),
 		Results:   make([]analyzer.Result, len(sources)),
+		Diffs:     map[string]history.DiffResult{},
 	}
 	for i, source := range sources {
 		job.Results[i] = analyzer.Result{
@@ -199,20 +235,21 @@ func exportHandler(w http.ResponseWriter, r *http.Request, id string) {
 			File   string `json:"file"`
 			Origin string `json:"origin"`
 		}
-		var out []exported
+		out := []exported{}
 		for _, res := range job.Results {
 			for _, f := range res.Findings {
 				out = append(out, exported{Finding: f, File: res.Name, Origin: res.Origin})
 			}
-		}
-		if out == nil {
-			out = []exported{}
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
 }
 
 func historyHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	records, err := history.ListHistory()
 	if err != nil {
 		jsonError(w, err.Error(), http.StatusInternalServerError)
@@ -221,28 +258,46 @@ func historyHandler(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, records)
 }
 
+// processJob runs the job through a fixed worker pool. Each successful result
+// is diffed against the stored snapshot before the snapshot is replaced, so
+// the UI can show new versus resolved findings.
 func processJob(jobID string, sources []analyzer.SourceInput) {
 	setJobStatus(jobID, "running", "")
 
 	type item struct {
 		idx    int
 		result analyzer.Result
+		diff   history.DiffResult
+		hasDif bool
 	}
 	results := make(chan item, len(sources))
+	indices := make(chan int)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-
-	for idx, source := range sources {
-		wg.Add(1)
-		go func(i int, src analyzer.SourceInput) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results <- item{idx: i, result: runSource(src)}
-		}(idx, source)
+	workers := 4
+	if len(sources) < workers {
+		workers = len(sources)
 	}
-
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range indices {
+				result := runSource(sources[idx])
+				it := item{idx: idx, result: result}
+				if result.Error == "" {
+					if diff, err := history.Diff(result); err == nil {
+						it.diff, it.hasDif = diff, true
+					}
+				}
+				results <- it
+			}
+		}()
+	}
 	go func() {
+		for i := range sources {
+			indices <- i
+		}
+		close(indices)
 		wg.Wait()
 		close(results)
 	}()
@@ -253,17 +308,22 @@ func processJob(jobID string, sources []analyzer.SourceInput) {
 		job.Results[item.idx] = item.result
 		job.Completed++
 		job.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if item.hasDif {
+			job.Diffs[item.result.ID] = item.diff
+		}
 		if job.Completed == job.Total {
 			job.Status = "completed"
 		}
 		store.mu.Unlock()
-		if item.result.Error == "" {
-			_ = history.Save(item.result)
-		}
 	}
 }
 
 func runSource(src analyzer.SourceInput) analyzer.Result {
+	if src.Content != "" || src.Kind == analyzer.SourceJS {
+		result := analyzer.Analyze(src)
+		result.Status = "completed"
+		return result
+	}
 	input, err := analyzer.LoadURL(src.Origin)
 	if err != nil {
 		return analyzer.Result{
@@ -286,7 +346,9 @@ func runSource(src analyzer.SourceInput) analyzer.Result {
 	return result
 }
 
-func collectJSSources(form *multipart.Form) ([]analyzer.SourceInput, error) {
+// collectSources accepts pasted URL lists, uploaded URL list files and
+// uploaded local .js files in one multipart form.
+func collectSources(form *multipart.Form) ([]analyzer.SourceInput, error) {
 	urls, err := collectLinesFromForm(form, "urls")
 	if err != nil {
 		return nil, err
@@ -294,14 +356,12 @@ func collectJSSources(form *multipart.Form) ([]analyzer.SourceInput, error) {
 	seen := map[string]bool{}
 	var out []analyzer.SourceInput
 	var invalid []string
+
 	for _, raw := range urls {
 		jsURL := strings.TrimSpace(raw)
 		if jsURL == "" || seen[jsURL] {
 			continue
 		}
-		// Accept any http(s) URL. Whether it actually serves JavaScript is
-		// decided after fetching (see analyzer.LoadURL), and per-file errors
-		// are reported in the UI instead of silently dropping input.
 		if !(strings.HasPrefix(jsURL, "http://") || strings.HasPrefix(jsURL, "https://")) {
 			if len(invalid) < 3 {
 				invalid = append(invalid, jsURL)
@@ -316,10 +376,60 @@ func collectJSSources(form *multipart.Form) ([]analyzer.SourceInput, error) {
 			Origin: jsURL,
 		})
 	}
+
+	uploaded, err := collectUploadedJS(form)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, uploaded...)
+
 	if len(out) == 0 && len(invalid) > 0 {
-		return nil, fmt.Errorf("no valid URLs: %q %s", strings.Join(invalid, ", "), "— each line must start with http:// or https://")
+		return nil, fmt.Errorf("no valid URLs: %q — each line must start with http:// or https://", strings.Join(invalid, ", "))
 	}
 	return out, nil
+}
+
+// collectUploadedJS turns each uploaded .js file (or anything sent in the
+// jsfile field) into a local source; other uploads are URL lists.
+func collectUploadedJS(form *multipart.Form) ([]analyzer.SourceInput, error) {
+	var out []analyzer.SourceInput
+	for field, headers := range form.File {
+		for _, header := range headers {
+			isJS := field == "jsfile" || strings.EqualFold(filepath.Ext(header.Filename), ".js")
+			if !isJS {
+				continue
+			}
+			content, err := readUploadedSource(header)
+			if err != nil {
+				return nil, err
+			}
+			name := filepath.Base(header.Filename)
+			out = append(out, analyzer.SourceInput{
+				ID:      analyzer.SourceKey(analyzer.SourceJS, name),
+				Name:    name,
+				Kind:    analyzer.SourceJS,
+				Origin:  name,
+				Content: content,
+			})
+		}
+	}
+	return out, nil
+}
+
+func readUploadedSource(header *multipart.FileHeader) (string, error) {
+	file, err := header.Open()
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, analyzer.MaxSourceBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(body) > analyzer.MaxSourceBytes {
+		return "", fmt.Errorf("%s exceeds %d MB", header.Filename, analyzer.MaxSourceBytes>>20)
+	}
+	return string(body), nil
 }
 
 func collectLinesFromForm(form *multipart.Form, field string) ([]string, error) {
@@ -340,8 +450,11 @@ func collectLinesFromForm(form *multipart.Form, field string) ([]string, error) 
 			}
 		}
 	}
-	for _, headers := range form.File {
+	for fileField, headers := range form.File {
 		for _, header := range headers {
+			if fileField == "jsfile" || strings.EqualFold(filepath.Ext(header.Filename), ".js") {
+				continue
+			}
 			lines, err := readUploadedLines(header)
 			if err != nil {
 				return nil, err
@@ -360,8 +473,7 @@ func readUploadedLines(header *multipart.FileHeader) ([]string, error) {
 		return nil, err
 	}
 	defer file.Close()
-	limited := io.LimitReader(file, analyzer.MaxSourceBytes+1)
-	body, err := io.ReadAll(limited)
+	body, err := io.ReadAll(io.LimitReader(file, analyzer.MaxSourceBytes+1))
 	if err != nil {
 		return nil, err
 	}

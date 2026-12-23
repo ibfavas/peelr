@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const MaxSourceBytes = 20 << 20
@@ -31,6 +33,21 @@ const (
 
 var browserUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0 Safari/537.36"
 
+// Shared HTTP client: bounded per-host connections, explicit phase timeouts
+// and a hard overall deadline so slow hosts cannot stall a scan.
+var httpClient = &http.Client{
+	Timeout: 20 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		MaxIdleConnsPerHost:   4,
+		MaxConnsPerHost:       8,
+		IdleConnTimeout:       30 * time.Second,
+	},
+}
+
 func LoadURL(raw string) (SourceInput, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -46,8 +63,7 @@ func LoadURL(raw string) (SourceInput, error) {
 	}
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Accept", "application/javascript, text/javascript, */*")
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return SourceInput{}, err
 	}
@@ -118,6 +134,7 @@ func Analyze(input SourceInput) Result {
 	content := strings.ReplaceAll(input.Content, "\r\n", "\n")
 	lines := strings.Split(content, "\n")
 	result.LineCount = len(lines)
+	result.lines = lines
 	result.Minified = detectMinified(content, lines)
 	dedup := map[string]bool{}
 
@@ -143,8 +160,7 @@ func processSegment(result *Result, dedup map[string]bool, lines []string, lineN
 	if trimmed == "" {
 		return
 	}
-	context := trimContext(trimmed)
-
+	collectSourceMaps(result, dedup, lines, lineNo, colOffset, segment)
 	if isCommentLine(trimmed) {
 		for _, d := range commentDetectors {
 			if d.re.MatchString(trimmed) {
@@ -152,11 +168,9 @@ func processSegment(result *Result, dedup map[string]bool, lines []string, lineN
 					Category:   d.category,
 					Type:       d.name,
 					Title:      d.title,
-					Value:      context,
+					Value:      trimContext(trimmed),
 					Line:       lineNo,
 					Column:     colOffset + 1,
-					Context:    context,
-					Snippet:    makeSnippet(lines, lineNo),
 					Severity:   d.severity,
 					Confidence: d.confidence,
 					Note:       d.note,
@@ -167,7 +181,7 @@ func processSegment(result *Result, dedup map[string]bool, lines []string, lineN
 	}
 
 	if len(segment) <= maxChunkLen {
-		processChunk(result, dedup, lines, lineNo, colOffset, segment, context)
+		processChunk(result, dedup, lines, lineNo, colOffset, segment)
 		return
 	}
 
@@ -176,36 +190,65 @@ func processSegment(result *Result, dedup map[string]bool, lines []string, lineN
 	// literal in the chunk. So extract literals once for the whole line,
 	// then scan the stateless code patterns in overlapping chunks.
 	stripped, lits := extractLiterals(segment)
-	reqSpans := collectRequestSpans(result, dedup, lines, lineNo, colOffset, segment, context)
+	reqSpans := collectRequestSpans(result, dedup, lines, lineNo, colOffset, segment)
 	for off := 0; off < len(segment); off += chunkStep {
 		end := off + maxChunkLen
 		if end > len(segment) {
 			end = len(segment)
 		}
-		processCodePatterns(result, dedup, lines, lineNo, colOffset+off, segment[off:end], stripped[off:end], context)
+		processCodePatterns(result, dedup, lines, lineNo, colOffset+off, segment[off:end], stripped[off:end])
 		if end == len(segment) {
 			break
 		}
 	}
 	for _, lit := range lits {
-		processLiteral(result, dedup, lines, lineNo, colOffset, segment, lit, reqSpans, context)
+		processLiteral(result, dedup, lines, lineNo, colOffset, segment, lit, reqSpans)
+	}
+}
+
+// collectSourceMaps reports sourceMappingURL= comments (not string literals,
+// so they need a raw code scan) with the referenced map URL as the value.
+func collectSourceMaps(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment string) {
+	for _, d := range sourceMapDetectors {
+		if d.scope == scopeLiteral {
+			continue
+		}
+		for _, loc := range d.re.FindAllStringSubmatchIndex(segment, maxMatchesPerScan) {
+			value := segment[loc[0]:loc[1]]
+			column := colOffset + loc[0] + 1
+			if len(loc) >= 4 && loc[2] >= 0 {
+				value = segment[loc[2]:loc[3]]
+				column = colOffset + loc[2] + 1
+			}
+			addFinding(result, dedup, Finding{
+				Category:   d.category,
+				Type:       d.name,
+				Title:      d.title,
+				Value:      normalizeValue(value),
+				Line:       lineNo,
+				Column:     column,
+				Severity:   d.severity,
+				Confidence: d.confidence,
+				Note:       d.note,
+			})
+		}
 	}
 }
 
 // processChunk handles a normal-length segment: extract literals, then run
 // code patterns and literal patterns.
-func processChunk(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment, context string) {
+func processChunk(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment string) {
 	stripped, lits := extractLiterals(segment)
-	reqSpans := collectRequestSpans(result, dedup, lines, lineNo, colOffset, segment, context)
-	processCodePatterns(result, dedup, lines, lineNo, colOffset, segment, stripped, context)
+	reqSpans := collectRequestSpans(result, dedup, lines, lineNo, colOffset, segment)
+	processCodePatterns(result, dedup, lines, lineNo, colOffset, segment, stripped)
 	for _, lit := range lits {
-		processLiteral(result, dedup, lines, lineNo, colOffset, segment, lit, reqSpans, context)
+		processLiteral(result, dedup, lines, lineNo, colOffset, segment, lit, reqSpans)
 	}
 }
 
 // collectRequestSpans reports fetch()/axios/... calls and returns their
 // match spans so generic endpoint detection can skip already-reported URLs.
-func collectRequestSpans(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment, context string) [][2]int {
+func collectRequestSpans(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment string) [][2]int {
 	reqSpans := [][2]int{}
 	// Long lines may hold thousands of calls; the per-category cap bounds
 	// output, so allow more matches here than in a normal chunk.
@@ -230,8 +273,6 @@ func collectRequestSpans(result *Result, dedup map[string]bool, lines []string, 
 				Value:      normalizeValue(value),
 				Line:       lineNo,
 				Column:     colOffset + loc[2] + 1,
-				Context:    context,
-				Snippet:    makeSnippet(lines, lineNo),
 				Severity:   d.severity,
 				Confidence: d.confidence,
 			})
@@ -243,7 +284,7 @@ func collectRequestSpans(result *Result, dedup map[string]bool, lines []string, 
 // processCodePatterns runs the code-scope detectors (DOM sinks, function
 // parameters) against a segment. `stripped` is the same segment with string
 // literal contents blanked; both share coordinates.
-func processCodePatterns(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment, stripped, context string) {
+func processCodePatterns(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment, stripped string) {
 	// DOM sinks run against the line with literals blanked, except
 	// detectors marked raw, which need to see string arguments.
 	for _, d := range sinkDetectors {
@@ -265,8 +306,6 @@ func processCodePatterns(result *Result, dedup map[string]bool, lines []string, 
 				Value:      normalizeValue(value),
 				Line:       lineNo,
 				Column:     colOffset + loc[0] + 1,
-				Context:    context,
-				Snippet:    makeSnippet(lines, lineNo),
 				Severity:   d.severity,
 				Confidence: conf,
 				Note:       note,
@@ -277,17 +316,17 @@ func processCodePatterns(result *Result, dedup map[string]bool, lines []string, 
 	// Function parameters: only sensitive-named ones are worth reporting.
 	seenParams := map[string]bool{}
 	for _, match := range functionDeclRe.FindAllStringSubmatchIndex(stripped, maxMatchesPerScan) {
-		collectSensitiveParams(result, dedup, lines, lineNo, colOffset, segment, context, match, seenParams)
+		collectSensitiveParams(result, dedup, lines, lineNo, colOffset, segment, match, seenParams)
 	}
 	for _, match := range arrowDeclRe.FindAllStringSubmatchIndex(stripped, maxMatchesPerScan) {
-		collectSensitiveParams(result, dedup, lines, lineNo, colOffset, segment, context, match, seenParams)
+		collectSensitiveParams(result, dedup, lines, lineNo, colOffset, segment, match, seenParams)
 	}
 }
 
 // processLiteral runs the value-scope detectors (secrets, endpoints,
 // parameters, paths, emails) against a single string literal. lit.start is
 // the literal's offset within segment; colOffset shifts to line coordinates.
-func processLiteral(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment string, lit strLiteral, reqSpans [][2]int, context string) {
+func processLiteral(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment string, lit strLiteral, reqSpans [][2]int) {
 	litCol := colOffset + lit.start
 	isEndpoint := false
 
@@ -321,8 +360,6 @@ func processLiteral(result *Result, dedup map[string]bool, lines []string, lineN
 				Value:      value,
 				Line:       lineNo,
 				Column:     litCol + loc[2*g] + 1,
-				Context:    context,
-				Snippet:    makeSnippet(lines, lineNo),
 				Severity:   d.severity,
 				Confidence: conf,
 				Note:       note,
@@ -338,8 +375,9 @@ func processLiteral(result *Result, dedup map[string]bool, lines []string, lineN
 		// A template literal with interpolation ("Bearer ${token}") holds a
 		// variable reference, not a hardcoded value. Email-shaped values are
 		// left to the email detector (or dropped as example domains).
-		if len(value) >= 4 && !isDummyValue(value) &&
-			!strings.Contains(value, "${") && !looksLikeEmail(value) {
+		if len(value) >= 4 && !isDummyValue(value) && !isPlaceholder(value) &&
+			!strings.Contains(value, "${") && !looksLikeEmail(value) &&
+			!strings.ContainsAny(value, "(){}[]<>\\\"`") && shannonEntropy(value) >= 1.5 {
 			typ, title, sev := "secret_value", "Hardcoded Secret", SevMedium
 			switch {
 			case isPasswordKey(key):
@@ -359,8 +397,6 @@ func processLiteral(result *Result, dedup map[string]bool, lines []string, lineN
 				Value:      normalizeValue(value),
 				Line:       lineNo,
 				Column:     litCol + 1,
-				Context:    context,
-				Snippet:    makeSnippet(lines, lineNo),
 				Severity:   sev,
 				Confidence: conf,
 				Note:       note,
@@ -382,15 +418,13 @@ func processLiteral(result *Result, dedup map[string]bool, lines []string, lineN
 			Value:      normalizeValue(v),
 			Line:       lineNo,
 			Column:     litCol + 1,
-			Context:    context,
-			Snippet:    makeSnippet(lines, lineNo),
 			Severity:   SevInfo,
 			Confidence: ConfMedium,
 		})
 	}
 
 	// Query parameters, only inside URL-like literals.
-	if strings.Contains(lit.value, "?") {
+	if strings.Contains(lit.value, "?") && isURLishLiteral(lit.value) {
 		for _, loc := range queryParamRe.FindAllStringSubmatchIndex(lit.value, maxMatchesPerScan) {
 			if len(loc) < 4 || loc[2] < 0 {
 				continue
@@ -408,8 +442,6 @@ func processLiteral(result *Result, dedup map[string]bool, lines []string, lineN
 				Value:      name,
 				Line:       lineNo,
 				Column:     litCol + loc[2] + 1,
-				Context:    context,
-				Snippet:    makeSnippet(lines, lineNo),
 				Severity:   severity,
 				Confidence: confidence,
 				Note:       note,
@@ -417,32 +449,34 @@ func processLiteral(result *Result, dedup map[string]bool, lines []string, lineN
 		}
 	}
 
-	// Path and filename patterns. A literal already reported as an endpoint
-	// is not reported again as a generic unix path.
-	for _, d := range pathDetectors {
-		for _, loc := range d.re.FindAllStringSubmatchIndex(lit.value, maxMatchesPerScan) {
-			value := strings.TrimSpace(lit.value[loc[0]:loc[1]])
-			if d.name == "unix_path" && isEndpoint {
+	// Path and filename patterns, plus .js.map literal references.
+	for _, detectors := range [][]detector{pathDetectors, sourceMapDetectors} {
+		for _, d := range detectors {
+			if d.scope != scopeLiteral {
 				continue
 			}
-			addFinding(result, dedup, Finding{
-				Category:   d.category,
-				Type:       d.name,
-				Title:      d.title,
-				Value:      normalizeValue(value),
-				Line:       lineNo,
-				Column:     litCol + loc[0] + 1,
-				Context:    context,
-				Snippet:    makeSnippet(lines, lineNo),
-				Severity:   d.severity,
-				Confidence: d.confidence,
-				Note:       d.note,
-			})
+			for _, loc := range d.re.FindAllStringSubmatchIndex(lit.value, maxMatchesPerScan) {
+				value := strings.TrimSpace(lit.value[loc[0]:loc[1]])
+				if d.name == "unix_path" && isEndpoint {
+					continue
+				}
+				addFinding(result, dedup, Finding{
+					Category:   d.category,
+					Type:       d.name,
+					Title:      d.title,
+					Value:      normalizeValue(value),
+					Line:       lineNo,
+					Column:     litCol + loc[0] + 1,
+					Severity:   d.severity,
+					Confidence: d.confidence,
+					Note:       d.note,
+				})
+			}
 		}
 	}
 }
 
-func collectSensitiveParams(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment, context string, match []int, seen map[string]bool) {
+func collectSensitiveParams(result *Result, dedup map[string]bool, lines []string, lineNo, colOffset int, segment string, match []int, seen map[string]bool) {
 	if len(match) < 4 || match[2] < 0 {
 		return
 	}
@@ -467,8 +501,6 @@ func collectSensitiveParams(result *Result, dedup map[string]bool, lines []strin
 			Value:      name,
 			Line:       lineNo,
 			Column:     colOffset + column + 1,
-			Context:    context,
-			Snippet:    makeSnippet(lines, lineNo),
 			Severity:   SevMedium,
 			Confidence: ConfHigh,
 			Note:       "Sensitive parameter name detected.",
@@ -601,6 +633,10 @@ func addFinding(result *Result, dedup map[string]bool, finding Finding) {
 		return
 	}
 	dedup[key] = true
+	if result.lines != nil && finding.Line >= 1 && finding.Line <= len(result.lines) {
+		finding.Context = contextAt(result.lines[finding.Line-1], finding.Column)
+		finding.Snippet = makeSnippet(result.lines, finding.Line, finding.Column)
+	}
 	if len(result.Findings) >= maxTotalFindings {
 		result.Summary.Truncated["total"]++
 		return
@@ -622,6 +658,9 @@ func addFinding(result *Result, dedup map[string]bool, finding Finding) {
 	}
 	if finding.Category == "comments" {
 		result.Summary.InterestingComment++
+	}
+	if finding.Category == "source_maps" {
+		result.Summary.SourceMaps++
 	}
 }
 
@@ -690,6 +729,14 @@ func isCommentLine(line string) bool {
 		strings.HasPrefix(line, "*") || strings.HasPrefix(line, "#")
 }
 
+// longLineThreshold is where a line stops being readable prose/code and starts
+// needing a tight window around the match instead of leading context.
+const longLineThreshold = 200
+
+// snippetRadius is about half of the 80-120 character window kept around a
+// match on minified lines.
+const snippetRadius = 55
+
 func trimContext(line string) string {
 	line = strings.TrimSpace(line)
 	if len(line) > 220 {
@@ -698,7 +745,65 @@ func trimContext(line string) string {
 	return line
 }
 
-func makeSnippet(lines []string, lineNo int) string {
+// contextAt returns readable context for a finding: the trimmed line for
+// normal code, or a tight window around the match column for minified lines.
+func contextAt(line string, col int) string {
+	if len(line) <= longLineThreshold {
+		return trimContext(line)
+	}
+	return windowAround(line, col-1, snippetRadius)
+}
+
+// windowAround returns s[start:end] with ellipses marking trimmed sides, where
+// start is centered on col0. It is UTF-8 safe at the boundaries.
+func windowAround(s string, col0, radius int) string {
+	if len(s) <= 2*radius+2 {
+		return strings.TrimSpace(s)
+	}
+	if col0 < 0 {
+		col0 = 0
+	}
+	if col0 > len(s) {
+		col0 = len(s)
+	}
+	start := col0 - radius
+	end := col0 + radius
+	if start < 0 {
+		start = 0
+		end = min(len(s), start+2*radius)
+	}
+	if end > len(s) {
+		end = len(s)
+		start = max(0, end-2*radius)
+	}
+	// Do not cut a UTF-8 rune in half.
+	for start > 0 && start < len(s) && !utf8.RuneStart(s[start]) {
+		start--
+	}
+	for end < len(s) && !utf8.RuneStart(s[end]) {
+		end++
+	}
+	prefix := ""
+	if start > 0 {
+		prefix = "..."
+	}
+	suffix := ""
+	if end < len(s) {
+		suffix = "..."
+	}
+	return prefix + s[start:end] + suffix
+}
+
+// makeSnippet renders source context around a finding. Normal files keep the
+// usual +/-2 lines; minified single-line bundles collapse to one tight window
+// around the column instead of repeating a megabyte line per finding.
+func makeSnippet(lines []string, lineNo, col int) string {
+	if lineNo < 1 || lineNo > len(lines) {
+		return ""
+	}
+	if len(lines[lineNo-1]) > longLineThreshold {
+		return fmt.Sprintf("%4d | %s", lineNo, windowAround(lines[lineNo-1], col-1, snippetRadius))
+	}
 	start := lineNo - 2
 	if start < 1 {
 		start = 1
@@ -710,8 +815,8 @@ func makeSnippet(lines []string, lineNo int) string {
 	var b strings.Builder
 	for i := start; i <= end; i++ {
 		content := lines[i-1]
-		if len(content) > 400 {
-			content = content[:400] + "..."
+		if len(content) > longLineThreshold {
+			content = windowAround(content, 0, 80)
 		}
 		b.WriteString(fmt.Sprintf("%4d | %s", i, content))
 		if i < end {

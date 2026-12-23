@@ -381,3 +381,106 @@ func TestLongLineLiteralAccountingExact(t *testing.T) {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+func TestMinifiedSnippetTrimmed(t *testing.T) {
+	prefix := strings.Repeat("var filler_"+strings.Repeat("z", 60)+"=1;", 80)
+	suffix := strings.Repeat("var tail_"+strings.Repeat("q", 60)+"=2;", 80)
+	content := prefix + `fetch("/api/v1/deep/endpoint")` + suffix
+	r := analyzeOne(t, content)
+	if !r.Minified {
+		t.Fatal("long single-line bundle not flagged as minified")
+	}
+	var found *Finding
+	for i, f := range r.Findings {
+		if f.Type == "fetch" && f.Value == "/api/v1/deep/endpoint" {
+			found = &r.Findings[i]
+		}
+	}
+	if found == nil {
+		t.Fatal("endpoint in minified line not found")
+	}
+	if len(found.Snippet) > 200 || len(found.Context) > 200 {
+		t.Fatalf("snippet not trimmed: snippet=%d context=%d chars", len(found.Snippet), len(found.Context))
+	}
+	if !strings.Contains(found.Snippet, "/api/v1/deep/endpoint") {
+		t.Fatalf("snippet does not contain match: %q", found.Snippet)
+	}
+	if !strings.Contains(found.Context, "/api/v1/deep/endpoint") {
+		t.Fatalf("context does not contain match: %q", found.Context)
+	}
+	if strings.HasPrefix(strings.TrimSpace(found.Context), "var filler_") {
+		t.Fatalf("context started at line head instead of around match: %q", found.Context)
+	}
+}
+
+func TestSourceMapDetection(t *testing.T) {
+	content := "var a=1;\n//# sourceMappingURL=app.js.map\nconst mapPath = \"/static/app.js.map\";\n"
+	r := analyzeOne(t, content)
+	types := findingTypes(r)
+	if types["source_map_comment"] != 1 {
+		t.Fatalf("expected 1 sourceMappingURL finding, got %d", types["source_map_comment"])
+	}
+	if types["source_map_path"] != 1 {
+		t.Fatalf("expected 1 .js.map path finding, got %d", types["source_map_path"])
+	}
+	if r.Summary.SourceMaps < 2 {
+		t.Fatalf("expected source map summary count >= 2, got %d", r.Summary.SourceMaps)
+	}
+	for _, f := range r.Findings {
+		if f.Type == "source_map_comment" && f.Value != "app.js.map" {
+			t.Fatalf("unexpected source map value: %q", f.Value)
+		}
+	}
+}
+
+func TestSourceMapOnMinifiedLine(t *testing.T) {
+	content := strings.Repeat("var a=1;", 500) + "//# sourceMappingURL=bundle.min.js.map"
+	r := analyzeOne(t, content)
+	if n := findingTypes(r)["source_map_comment"]; n != 1 {
+		t.Fatalf("expected source map comment on minified line, got %d", n)
+	}
+}
+
+func TestLowEntropySecretsSuppressed(t *testing.T) {
+	cases := []string{
+		`const cfg = "api_key=xxxxxxxxxxxxxxxxxxxx";`,
+		`const cfg = "api_key=00000000000000000000";`,
+		"const cfg = \"api_key=abcdefghijklmnopqrstuvwx\";",
+		`const cfg = "password=${passwordValue}";`,
+		"const cfg = \"api_key=" + strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=", 2) + "\";",
+	}
+	for _, src := range cases {
+		r := analyzeOne(t, src)
+		if n := findingTypes(r)["generic_key"] + findingTypes(r)["embedded_credential"]; n != 0 {
+			t.Errorf("low-entropy/placeholder secret reported for %q: %d", src, n)
+		}
+	}
+}
+
+func TestHighEntropySecretKept(t *testing.T) {
+	r := analyzeOne(t, `const cfg = "api_key=Q9vT7zLm2XpR4nK8wB3s";`)
+	if n := findingTypes(r)["generic_key"]; n != 1 {
+		t.Fatalf("expected real-looking key kept, got %d", n)
+	}
+}
+
+func TestVendorNoiseSuppressed(t *testing.T) {
+	r := analyzeOne(t, `const ns = "http://www.w3.org/1999/xhtml";`+"\n"+`const mime = "image/jpeg";`+"\n"+`const weird = "this.password=this.password)}}e.InputBox=u;";`+"\n")
+	if n := findingTypes(r)["endpoint_literal"]; n != 0 {
+		t.Fatalf("namespace/MIME false positives: %d endpoints", n)
+	}
+	if n := findingTypes(r)["embedded_credential"] + findingTypes(r)["generic_key"]; n != 0 {
+		t.Fatalf("code-fragment credential false positive: %d", n)
+	}
+}
+
+func TestQueryParamNoiseSuppressed(t *testing.T) {
+	r := analyzeOne(t, "const s = \"some random prose?this.ctrlKey=x\";\n")
+	if n := findingTypes(r)["query_parameter"]; n != 0 {
+		t.Fatalf("dotted/literal noise reported as query param: %d", n)
+	}
+	ok := analyzeOne(t, "const u = \"/api/search?page=2&token=abc\";\n")
+	if findingTypes(ok)["query_parameter"] == 0 {
+		t.Fatal("real URL query params not detected")
+	}
+}

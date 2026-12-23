@@ -52,7 +52,7 @@ var secretDetectors = []detector{
 	{category: "api_keys", name: "firebase", title: "Firebase Reference", severity: SevMedium, confidence: ConfMedium, scope: scopeLiteral, re: regexp.MustCompile(`[a-z0-9-]+\.firebaseio\.com`)},
 	{category: "api_keys", name: "jwt", title: "JWT Token", severity: SevHigh, confidence: ConfHigh, scope: scopeLiteral, re: regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), validate: validateJWT},
 	{category: "api_keys", name: "sendgrid", title: "SendGrid API Key", severity: SevHigh, confidence: ConfHigh, scope: scopeLiteral, re: regexp.MustCompile(`\bSG\.[a-zA-Z0-9_-]{22,}\.[a-zA-Z0-9_-]{43,}\b`)},
-	{category: "api_keys", name: "generic_key", title: "Generic API Key", severity: SevMedium, confidence: ConfLow, scope: scopeLiteral, group: 2, note: "Generic key pattern. Validate manually.", re: regexp.MustCompile(`(?i)(?:api[_-]?key|apikey|client[_-]?secret|access[_-]?token)\s*[:=]\s*['"]?([^'"\s;,]{12,})['"]?`), validate: validateSecretValue},
+	{category: "api_keys", name: "generic_key", title: "Generic API Key", severity: SevMedium, confidence: ConfLow, scope: scopeLiteral, group: 1, note: "Generic key pattern. Validate manually.", re: regexp.MustCompile(`(?i)(?:api[_-]?key|apikey|client[_-]?secret|access[_-]?token)\s*[:=]\s*['"]?([^'"\s;,]{12,})['"]?`), validate: validateSecretValue},
 
 	{category: "credentials", name: "embedded_credential", title: "Embedded Credential Pair", severity: SevHigh, confidence: ConfLow, scope: scopeLiteral, group: 2, note: "Credential-style key=value pair embedded in a string. Validate manually.", re: regexp.MustCompile(`(?i)\b(password|passwd|pwd|api[_-]?key|client[_-]?secret|access[_-]?token)\s*[:=]\s*['"]?([^'"\s;,]{8,})['"]?`), validate: validateSecretValue},
 	{category: "credentials", name: "basic_auth", title: "Basic Auth Header", severity: SevHigh, confidence: ConfHigh, scope: scopeLiteral, group: 1, re: regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/=]{12,})`), validate: validateBasicAuth},
@@ -95,6 +95,14 @@ var pathDetectors = []detector{
 	{category: "paths", name: "sensitive_file", title: "Sensitive Filename", severity: SevMedium, confidence: ConfHigh, scope: scopeLiteral, note: "Reference to a file that often holds secrets.", re: regexp.MustCompile(`(?i)(?:^|/)(?:\.env(?:\.[\w.]+)?|id_rsa|id_dsa|\.pem|\.p12|\.pfx|\.keystore|secrets?\.json|config\.json|wp-config\.php|\.git/config)$`)},
 }
 
+// sourceMapDetectors surface source-map references so analysts can pull the
+// original sources. The comment form sits on the raw segment (it is not a
+// string literal); the .js.map path form runs against literals.
+var sourceMapDetectors = []detector{
+	{category: "source_maps", name: "source_map_comment", title: "Source Map Reference", severity: SevInfo, confidence: ConfHigh, scope: scopeCode, raw: true, group: 1, note: "Fetch the referenced map to recover original source.", re: regexp.MustCompile(`(?i)sourceMappingURL\s*=\s*([^\s'"]+)`)},
+	{category: "source_maps", name: "source_map_path", title: "Source Map Path", severity: SevInfo, confidence: ConfMedium, scope: scopeLiteral, note: "Reference to a source map file.", re: regexp.MustCompile(`(?i)(?:^|/)[^\s/]+\.js\.map(?:[?#][^\s]*)?$`)},
+}
+
 var commentDetectors = []detector{
 	{category: "comments", name: "todo", title: "TODO Comment", severity: SevInfo, confidence: ConfLow, re: regexp.MustCompile(`(?i)\bTODO\b`)},
 	{category: "comments", name: "fixme", title: "FIXME Comment", severity: SevInfo, confidence: ConfLow, re: regexp.MustCompile(`(?i)\bFIXME\b`)},
@@ -110,7 +118,7 @@ var requestDetectors = []detector{
 	{category: "endpoints", name: "jquery_ajax", title: "jQuery AJAX Call", severity: SevInfo, confidence: ConfHigh, scope: scopeCode, group: 1, re: regexp.MustCompile(`\$\.(?:ajax|get|post)\s*\(\s*['"]([^'"]+)['"]`)},
 }
 
-var queryParamRe = regexp.MustCompile(`[?&]([a-zA-Z0-9_.\-]{1,64})=`)
+var queryParamRe = regexp.MustCompile(`[?&]([a-zA-Z0-9_\-]{1,64})=`)
 var functionDeclRe = regexp.MustCompile(`function(?:\s+[A-Za-z0-9_$]+)?\s*\(([^)]{1,200})\)`)
 var arrowDeclRe = regexp.MustCompile(`(?:const|let|var)?\s*[A-Za-z0-9_$]*\s*=\s*\(([^)]{1,200})\)\s*=>`)
 var userInputRe = regexp.MustCompile(`location\.(?:hash|search|href)|document\.(?:URL|cookie|referrer)|window\.name|URLSearchParams|event\.data|req\.(?:body|query|params)`)
